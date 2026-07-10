@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentvault"
+version = "0.2.0"
+description = "A lightweight, stateless-by-design agent harness for LLM-powered applications."
+readme = "README.md"
+requires-python = ">=3.11"
+
+authors = [
+    { name = "Shreyas Patil", email = "shrey.sp1411@gmail.com" },
+]
+keywords = ["llm", "agent", "ai", "async", "tool-calling"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+
+dependencies = [
+    "litellm>=1.40",
+    "pydantic>=2.0",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+redis = ["redis[hiredis]>=5.0"]
+ray = ["ray[serve]>=2.9"]
+otel = ["opentelemetry-api>=1.20"]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "mypy>=1.8",
+    "ruff>=0.4",
+]
+all = ["agentvault[redis,ray,otel]"]
+
+[project.urls]
+Homepage = "https://github.com/shreyaspatil/agentvault"
+Repository = "https://github.com/shreyaspatil/agentvault"
+Issues = "https://github.com/shreyaspatil/agentvault/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentvault"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"   # pytest-asyncio: run all async test functions automatically
