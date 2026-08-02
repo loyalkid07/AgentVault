@@ -13,13 +13,14 @@ import sys
 import time
 from typing import Any
 
-
 _LOG_LEVEL = os.environ.get("AGENTVAULT_LOG_LEVEL", "INFO").upper()
 
 # -- Optional OTel integration --
 # If opentelemetry is installed, we create spans. If not, we silently skip.
 try:
     from opentelemetry import trace
+    from opentelemetry.trace import Status, StatusCode
+
     _tracer = trace.get_tracer("agentvault")
     _OTEL_AVAILABLE = True
 except ImportError:
@@ -116,23 +117,25 @@ class SpanContext:
     def __init__(self, name: str) -> None:
         self._name = name
         self._span = None
-        self._token = None
+        self._activation = None
         self.start_time: float = 0.0
 
     def __enter__(self) -> SpanContext:
         self.start_time = time.perf_counter()
         if _OTEL_AVAILABLE and _tracer is not None:
             self._span = _tracer.start_span(self._name)
-            ctx = trace.set_span_in_context(self._span)
-            from contextvars import copy_context
-            # Activate span in current context
-            self._token = ctx
+            self._activation = trace.use_span(self._span, end_on_exit=False)
+            self._activation.__enter__()
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         if self._span is not None:
             if exc_type is not None:
-                self._span.set_status(trace.StatusCode.ERROR, str(exc_val))
+                if isinstance(exc_val, BaseException):
+                    self._span.record_exception(exc_val)
+                self._span.set_status(Status(StatusCode.ERROR, str(exc_val)))
+            if self._activation is not None:
+                self._activation.__exit__(exc_type, exc_val, exc_tb)
             self._span.end()
 
     @property

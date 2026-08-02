@@ -6,6 +6,7 @@ external dependencies to avoid circular imports.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -47,6 +48,15 @@ class LLMResponse:
 
 
 @dataclass
+class LLMStreamEvent:
+    """One normalized event from a streaming LLM response."""
+
+    kind: str
+    delta: str | None = None
+    tool_calls: list[ToolCall] | None = None
+
+
+@dataclass
 class ToolResult:
     """Result of executing a single tool call."""
     call_id: str
@@ -78,6 +88,7 @@ class Session:
     session_id: str
     messages: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    revision: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -107,6 +118,66 @@ class Session:
         if not self.messages or self.messages[0].get("role") != "system":
             return [{"role": "system", "content": system_prompt}] + list(self.messages)
         return list(self.messages)
+
+
+def assistant_tool_call_message(
+    content: str | None,
+    tool_calls: list[ToolCall],
+) -> dict[str, Any]:
+    """Build a provider-compatible assistant message containing tool calls."""
+
+    return {
+        "role": "assistant",
+        "content": content or "",
+        "tool_calls": [
+            {
+                "id": tool_call.id,
+                "type": "function",
+                "function": {
+                    "name": tool_call.name,
+                    "arguments": json.dumps(tool_call.arguments),
+                },
+            }
+            for tool_call in tool_calls
+        ],
+    }
+
+
+def messages_with_output_schema(
+    messages: list[dict[str, Any]],
+    schema_name: str,
+    schema: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Return LLM messages with a compact final-output JSON schema instruction."""
+
+    instruction = (
+        f"When you provide the final answer, return only JSON matching the "
+        f"'{schema_name}' schema: {json.dumps(schema, separators=(',', ':'))}"
+    )
+    prepared = list(messages)
+    if prepared and prepared[0].get("role") == "system":
+        first = dict(prepared[0])
+        first["content"] = f"{first.get('content', '')}\n\n{instruction}"
+        prepared[0] = first
+    else:
+        prepared.insert(0, {"role": "system", "content": instruction})
+    return prepared
+
+
+def bounded_llm_messages(
+    messages: list[dict[str, Any]],
+    max_messages: int | None,
+) -> list[dict[str, Any]]:
+    """Bound model context while retaining the system prompt and valid tool groups."""
+
+    if max_messages is None or len(messages) <= max_messages:
+        return messages
+    system = messages[:1] if messages and messages[0].get("role") == "system" else []
+    tail_size = max_messages - len(system)
+    tail = list(messages[-tail_size:])
+    while tail and tail[0].get("role") == "tool":
+        tail.pop(0)
+    return system + tail
 
 
 # -- Type aliases for user-supplied callbacks --

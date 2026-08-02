@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import Any, Callable, Optional, Union, get_args, get_origin, get_type_hints
+import types
+from enum import Enum
+from typing import Any, Callable, Literal, Union, get_args, get_origin, get_type_hints
 
 from agentvault._types import ToolDefinition
-
 from agentvault.errors import ToolDefinitionError
 
 # -- Python type → JSON Schema type mapping --
@@ -28,15 +29,16 @@ _TYPE_MAP: dict[type, str] = {
 def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
     """Convert a Python type hint to a JSON Schema fragment.
 
-    Handles primitives, Optional, list[T], and falls back to
-    ``"string"`` for unknown types.
+    Handles primitives, unions, lists, dictionaries, literals, and enums.
     """
     # Unwrap Optional[T] → T (Optional is Union[T, None])
     origin = get_origin(py_type)
-    if origin is Union:
+    if origin in (Union, types.UnionType):
         args = [a for a in get_args(py_type) if a is not type(None)]
         if len(args) == 1:
             return _python_type_to_json_schema(args[0])
+        if args:
+            return {"anyOf": [_python_type_to_json_schema(arg) for arg in args]}
 
     # list[T] → {"type": "array", "items": {...}}
     if origin is list:
@@ -48,19 +50,36 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
             }
         return {"type": "array"}
 
+    if origin is dict:
+        args = get_args(py_type)
+        schema: dict[str, Any] = {"type": "object"}
+        if len(args) == 2 and args[1] is not Any:
+            schema["additionalProperties"] = _python_type_to_json_schema(args[1])
+        return schema
+
+    if origin is Literal:
+        values = list(get_args(py_type))
+        schema: dict[str, Any] = {"enum": values}
+        if values and type(values[0]) in _TYPE_MAP:
+            schema["type"] = _TYPE_MAP[type(values[0])]
+        return schema
+
+    if py_type is Any:
+        return {}
+
     # Direct type lookup
     if py_type in _TYPE_MAP:
         return {"type": _TYPE_MAP[py_type]}
 
     # Enum support
-    if inspect.isclass(py_type) and issubclass(py_type, __import__("enum").Enum):
-        return {
-            "type": "string",
-            "enum": [e.value for e in py_type],
-        }
+    if inspect.isclass(py_type) and issubclass(py_type, Enum):
+        values = [item.value for item in py_type]
+        schema = {"enum": values}
+        if values and type(values[0]) in _TYPE_MAP:
+            schema["type"] = _TYPE_MAP[type(values[0])]
+        return schema
 
-    # Fallback — unknown types are treated as strings
-    return {"type": "string"}
+    raise ToolDefinitionError(f"Unsupported tool parameter type: {py_type!r}")
 
 
 def tool(fn: Callable) -> Callable:
@@ -109,14 +128,23 @@ def tool(fn: Callable) -> Callable:
         if param_name in ("self", "cls"):
             continue
 
-        py_type = hints.get(param_name, str)
+        if param_name not in hints:
+            raise ToolDefinitionError(
+                f"Tool '{fn.__name__}' parameter '{param_name}' must have a type annotation"
+            )
+        py_type = hints[param_name]
         properties[param_name] = _python_type_to_json_schema(py_type)
+        if param.default is not inspect.Parameter.empty:
+            properties[param_name]["default"] = param.default
 
         # Parameters without defaults are required
         if param.default is inspect.Parameter.empty:
             # Only mark as required if not Optional
             origin = get_origin(py_type)
-            if not (origin is Union and type(None) in get_args(py_type)):
+            if not (
+                origin in (Union, types.UnionType)
+                and type(None) in get_args(py_type)
+            ):
                 required.append(param_name)
 
     schema: dict[str, Any] = {

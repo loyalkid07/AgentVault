@@ -8,19 +8,32 @@ the existing tool-calling infrastructure with zero new abstractions.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Type
+import uuid
+from typing import Any, Callable
 
 from pydantic import BaseModel
 
-from agentvault._types import ToolDefinition, VerifierFn
-from agentvault.agent import Agent, AgentVaultError
+from agentvault._types import (
+    VerifierFn,
+    assistant_tool_call_message,
+    bounded_llm_messages,
+    messages_with_output_schema,
+)
+from agentvault.agent import Agent
+from agentvault.config import AgentConfig
+from agentvault.errors import (
+    AgentTimeoutError,
+    AgentVaultError,
+    ConfigurationError,
+    MaxIterationsError,
+    VerificationError,
+)
 from agentvault.executors.base import Executor
 from agentvault.executors.local import AsyncLocalExecutor
 from agentvault.llm.client import LLMClient
-from agentvault.logging import get_logger, log_event, SpanContext
+from agentvault.logging import SpanContext, get_logger, log_event
 from agentvault.state.base import StateStore
 from agentvault.state.memory import InMemoryStore
-from agentvault.config import AgentConfig
 
 logger = get_logger(__name__)
 
@@ -114,12 +127,19 @@ class Orchestrator:
         state_store: StateStore | None = None,
         executor: Executor | None = None,
         verifier: VerifierFn | None = None,
-        output_schema: Type[BaseModel] | None = None,
+        output_schema: type[BaseModel] | None = None,
         max_iterations: int = 15,
+        max_retries: int = 3,
+        max_history_messages: int | None = 50,
         temperature: float = 0.7,
+        max_tokens: int | None = None,
+        timeout: float = 120.0,
     ) -> None:
         if not agents:
             raise ValueError("Orchestrator requires at least one sub-agent")
+        agent_names = [agent.name for agent in agents]
+        if len(set(agent_names)) != len(agent_names):
+            raise ConfigurationError("Orchestrator sub-agent names must be unique")
 
         self._agents: dict[str, Agent] = {agent.name: agent for agent in agents}
         self._agent_schemas = [_agent_to_tool_schema(a) for a in agents]
@@ -129,22 +149,37 @@ class Orchestrator:
             model=model,
             system_prompt=system_prompt,
             temperature=temperature,
+            max_tokens=max_tokens,
             max_iterations=max_iterations,
+            max_retries=max_retries,
+            max_history_messages=max_history_messages,
+            timeout=timeout,
         )
         self._state_store = state_store or InMemoryStore()
         self._executor = executor or AsyncLocalExecutor()
         self._verifier = verifier
         self._output_schema = output_schema
-        self._llm = LLMClient(model=model, temperature=temperature)
+        self._llm = LLMClient(
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+        )
 
         # Collect user-supplied tool schemas (if any)
         self._extra_tool_schemas: list[dict[str, Any]] = []
         self._extra_tools: dict[str, Callable] = {}
         for fn in (tools or []):
             defn = getattr(fn, "__tool_definition__", None)
-            if defn is not None:
-                self._extra_tool_schemas.append(defn.schema)
-                self._extra_tools[defn.name] = fn
+            if defn is None:
+                raise ConfigurationError(
+                    f"Orchestrator tool '{getattr(fn, '__name__', fn)}' must use @tool"
+                )
+            delegation_names = {f"delegate_to_{agent_name}" for agent_name in agent_names}
+            if defn.name in self._extra_tools or defn.name in delegation_names:
+                raise ConfigurationError(f"Duplicate orchestrator tool '{defn.name}'")
+            self._extra_tool_schemas.append(defn.schema)
+            self._extra_tools[defn.name] = fn
 
     @property
     def name(self) -> str:
@@ -173,12 +208,20 @@ class Orchestrator:
         str | BaseModel
             The coordinator's synthesized response.
         """
-        return await self._executor.execute(
-            self._run_loop,
-            input_text,
-            session_id or __import__("uuid").uuid4().hex,
-            metadata,
-        )
+        try:
+            return await asyncio.wait_for(
+                self._executor.execute(
+                    self._run_loop,
+                    input_text,
+                    session_id or uuid.uuid4().hex,
+                    metadata,
+                ),
+                timeout=self._config.timeout,
+            )
+        except asyncio.TimeoutError as e:
+            raise AgentTimeoutError(
+                f"Orchestrator '{self.name}' exceeded timeout of {self._config.timeout}s"
+            ) from e
 
     def run_sync(
         self,
@@ -195,15 +238,10 @@ class Orchestrator:
         if loop is None:
             return asyncio.run(self.run(input_text, session_id, **metadata))
 
-        try:
-            import nest_asyncio
-            nest_asyncio.apply()
-            return asyncio.run(self.run(input_text, session_id, **metadata))
-        except ImportError:
-            raise RuntimeError(
-                "Cannot call run_sync() from within a running event loop. "
-                "Use 'await orchestrator.run()' instead, or install nest_asyncio."
-            )
+        raise RuntimeError(
+            "Cannot call run_sync() from within a running event loop. "
+            "Use 'await orchestrator.run()' instead."
+        )
 
     async def _run_loop(
         self,
@@ -228,8 +266,11 @@ class Orchestrator:
             if session is None:
                 session = Session(session_id=session_id, metadata=metadata)
                 session.add_message("system", self._config.system_prompt)
+            else:
+                session.metadata.update(metadata)
 
             session.add_message("user", input_text)
+            await self._state_store.save(session)
 
             # Combine agent delegation tools + any extra user tools
             all_tool_schemas = self._agent_schemas + self._extra_tool_schemas
@@ -237,35 +278,40 @@ class Orchestrator:
             retries_remaining = self._config.max_retries
 
             for iteration in range(1, self._config.max_iterations + 1):
+                llm_messages = bounded_llm_messages(
+                    session.messages,
+                    self._config.max_history_messages,
+                )
+                if self._output_schema is not None:
+                    llm_messages = messages_with_output_schema(
+                        session.messages,
+                        self._output_schema.__name__,
+                        self._output_schema.model_json_schema(),
+                    )
                 response = await self._llm.chat(
-                    messages=session.messages,
+                    messages=llm_messages,
                     tools=all_tool_schemas if all_tool_schemas else None,
                 )
 
                 if response.tool_calls:
                     # Add assistant message with tool call metadata
-                    session.messages.append({
-                        "role": "assistant",
-                        "content": response.content or "",
-                        "tool_calls": [
-                            {
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": str(tc.arguments),
-                                },
-                            }
-                            for tc in response.tool_calls
-                        ],
-                    })
+                    session.messages.append(
+                        assistant_tool_call_message(response.content, response.tool_calls)
+                    )
 
                     # Execute all tool calls (agent delegations + regular tools) concurrently
                     tasks = []
                     for tc in response.tool_calls:
                         if tc.name.startswith("delegate_to_"):
                             agent_name = tc.name[len("delegate_to_"):]
-                            tasks.append(self._delegate(tc.id, agent_name, tc.arguments))
+                            tasks.append(
+                                self._delegate(
+                                    tc.id,
+                                    agent_name,
+                                    tc.arguments,
+                                    session_id,
+                                )
+                            )
                         elif tc.name in self._extra_tools:
                             tasks.append(self._execute_extra_tool(tc.id, tc.name, tc.arguments))
                         else:
@@ -298,7 +344,6 @@ class Orchestrator:
                         retries_remaining -= 1
                         if retries_remaining < 0:
                             await self._state_store.save(session)
-                            from agentvault.agent import VerificationError
                             raise VerificationError(
                                 f"Orchestrator verifier rejected after all retries. "
                                 f"Last feedback: {verdict.feedback}"
@@ -307,6 +352,7 @@ class Orchestrator:
                             "user",
                             f"Your response was rejected. Please fix: {verdict.feedback}",
                         )
+                        await self._state_store.save(session)
                         continue
 
                 # Optional structured output
@@ -319,7 +365,6 @@ class Orchestrator:
                         retries_remaining -= 1
                         if retries_remaining < 0:
                             await self._state_store.save(session)
-                            from agentvault.agent import VerificationError
                             raise VerificationError(
                                 f"Failed to parse orchestrator response: {e}"
                             )
@@ -328,6 +373,7 @@ class Orchestrator:
                             f"Your response could not be parsed as valid JSON. Error: {e}. "
                             f"Please respond with valid JSON only.",
                         )
+                        await self._state_store.save(session)
                         continue
 
                 await self._state_store.save(session)
@@ -341,13 +387,16 @@ class Orchestrator:
                 return content
 
             await self._state_store.save(session)
-            from agentvault.agent import MaxIterationsError
             raise MaxIterationsError(
                 f"Orchestrator '{self.name}' hit max_iterations ({self._config.max_iterations})"
             )
 
     async def _delegate(
-        self, call_id: str, agent_name: str, arguments: dict[str, Any]
+        self,
+        call_id: str,
+        agent_name: str,
+        arguments: dict[str, Any],
+        parent_session_id: str,
     ) -> dict[str, str]:
         """Delegate a task to a sub-agent and return its response."""
         agent = self._agents.get(agent_name)
@@ -366,7 +415,10 @@ class Orchestrator:
         )
 
         try:
-            result = await agent.run(task)
+            result = await agent.run(
+                task,
+                session_id=f"{parent_session_id}:agent:{agent_name}",
+            )
             return {"call_id": call_id, "result": str(result)}
         except Exception as e:
             logger.error(f"Sub-agent '{agent_name}' failed: {e}")

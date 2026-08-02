@@ -19,6 +19,9 @@ class StateConnectionError(StateStoreError):
 class StateSerializationError(StateStoreError):
     """Raised when session data cannot be parsed or serialized."""
 
+class StateConflictError(StateStoreError):
+    """Raised when a stale session would overwrite a newer stored revision."""
+
 class LLMError(AgentVaultError):
     """Base exception for LLM provider errors."""
 

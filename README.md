@@ -7,7 +7,7 @@ A lightweight, stateless-by-design Python library for creating LLM-powered agent
 ```bash
 pip install agentvault                    # Core only
 pip install agentvault[redis]             # + Redis state store
-pip install agentvault[ray]               # + Ray executor
+pip install agentvault[ray]               # + Ray Serve deployment support
 pip install agentvault[redis,ray,otel]    # Everything
 ```
 
@@ -37,34 +37,74 @@ result = agent.run_sync("Find recent papers on RAG")
 
 ## Features
 
-- **Stateless by design** — Session state is externalized to a pluggable `StateStore`. No shared-actor race conditions.
+- **Externalized state** — Session state lives in a pluggable `StateStore`; Redis writes use optimistic revisions to reject stale updates.
 - **Concurrent tool execution** — Multiple tool calls run in parallel via `asyncio.gather`.
 - **`@tool` decorator** — Auto-generates OpenAI function-calling schemas from type hints and docstrings.
-- **Pluggable backends** — Swap `InMemoryStore` for `RedisStore`, or `AsyncLocalExecutor` for `RayExecutor`, without touching your agent code.
+- **Pluggable state** — Use `InMemoryStore` locally and `RedisStore` for shared production sessions.
 - **Verification loops** — Optional `verifier` callback catches bad LLM outputs before they reach the user.
-- **Structured outputs** — Pass a Pydantic model as `output_schema` to guarantee typed responses.
+- **Structured outputs** — Pass a Pydantic model as `output_schema` for schema-guided generation, validation, and retries.
 - **Multi-agent orchestration** — `Orchestrator` delegates sub-tasks to specialized agents using the agent-as-tool pattern.
 - **Structured logging** — Every LLM call, tool execution, and state transition emits JSON logs. Optional OpenTelemetry spans.
 
-## Production Usage (Redis + Ray)
+## Production Usage (Redis + Ray Serve)
 
 ```python
-from agentvault import Agent, tool, RedisStore, RayExecutor
+import os
+import secrets
+
+from ray import serve
+from agentvault import AgentDeployment, tool
 
 @tool
 def query_db(sql: str) -> str:
     """Run a SQL query against the database."""
     return db.execute(sql)
 
-agent = Agent(
-    name="analyst",
+class AnalystDeployment(AgentDeployment):
+    # This hook runs inside each Ray replica. Tool objects and their clients
+    # are created on the worker instead of being serialized from the driver.
+    def setup_tools(self):
+        return [query_db]
+
+    async def authorize_request(self, request, session_id, metadata):
+        # Keep real authentication at your gateway or implement this small hook.
+        supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
+        return secrets.compare_digest(supplied, os.environ["AGENTVAULT_API_TOKEN"])
+
+Analyst = AnalystDeployment.deployment(
+    num_replicas=4,
+    ray_actor_options={"num_cpus": 0.5},
+)
+
+app = Analyst.bind(
+    redis_url="redis://localhost:6379/0",
     model="gpt-4o",
     system_prompt="You are a data analyst.",
-    tools=[query_db],
-    state_store=RedisStore(url="redis://localhost:6379", ttl=3600),
-    executor=RayExecutor(num_replicas=4),
+    state_key_prefix="agentvault:analyst:session:",
 )
+
+serve.run(app, route_prefix="/analyst")
 ```
+
+`POST /analyst` returns JSON. `POST /analyst/stream` returns Server-Sent Events. Both accept:
+
+```json
+{
+  "session_id": "conversation-123",
+  "input_text": "Summarize this quarter",
+  "metadata": {}
+}
+```
+
+Invalid requests return a structured 422 response, stale Redis revisions return 409, and
+stream errors use stable `code`, `message`, `retryable`, and `request_id` fields. The default
+`authorize_request()` hook allows requests, so production deployments must use an
+authentication proxy or override the hook. Use a tenant-specific `state_key_prefix` after
+authentication; never trust a caller-supplied tenant ID as authorization.
+
+Conversation history sent to the model is bounded to 50 messages by default while the full
+session remains persisted. Set `max_history_messages=None` only when another context policy is
+already enforced.
 
 ## Multi-Agent
 
@@ -127,6 +167,15 @@ agent = Agent(
     verifier=no_pii,
     max_retries=3,
 )
+```
+
+## Development checks
+
+```bash
+pip install -e ".[dev]"
+python -m pytest -q
+python -m ruff check src tests
+python -m mypy src tests
 ```
 
 

@@ -43,9 +43,9 @@ dev = [
 all = ["agentvault[redis,ray,otel]"]
 
 [project.urls]
-Homepage = "https://github.com/shreyaspatil/agentvault"
-Repository = "https://github.com/shreyaspatil/agentvault"
-Issues = "https://github.com/shreyaspatil/agentvault/issues"
+Homepage = "https://github.com/loyalkid07/AgentVault"
+Repository = "https://github.com/loyalkid07/AgentVault"
+Issues = "https://github.com/loyalkid07/AgentVault/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentvault"]

@@ -6,23 +6,16 @@ Requires: pytest-asyncio (pip install agentvault[dev])
 All LLM calls are intercepted by MockLLM so no API key is needed.
 """
 
-import sys
+import json
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
-# Mock litellm before any agentvault imports — some CI environments don't have it.
-sys.modules["litellm"] = MagicMock()
-
-from pydantic import BaseModel
-
 from agentvault import Agent, tool
-from agentvault._types import LLMResponse, ToolCall, Usage, VerifierResult, Session
+from agentvault._types import LLMResponse, Session, ToolCall, Usage, VerifierResult
 from agentvault.errors import MaxIterationsError, VerificationError
-from agentvault.state.memory import InMemoryStore
+from agentvault.tools.registry import ToolRegistry
 from agentvault.voice import sentence_chunks
-
 
 # ---------------------------------------------------------------------------
 # Shared test helpers
@@ -255,3 +248,44 @@ async def test_sentence_chunks_empty_stream() -> None:
     async for chunk in sentence_chunks(_stream([])):
         result.append(chunk)
     assert result == []
+
+# ---------------------------------------------------------------------------
+# ToolRegistry & Filler tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_tool_registry_filler_bank() -> None:
+    """Test generating and rendering conversational fillers."""
+    @tool
+    def fetch_data(query: str, limit: int, verbose: bool) -> str:
+        """Fetch some data."""
+        return "Data"
+
+    async def mock_filler_llm(prompt: str) -> str:
+        return json.dumps([
+            "Getting {query} with limit {limit} (verbose: {verbose}).",
+            "Hold on, fetching {query}."
+        ])
+
+    registry = ToolRegistry(tools=[fetch_data], filler_llm=mock_filler_llm)
+    await registry.build_filler_bank()
+
+    assert "fetch_data" in registry.filler_bank
+    assert len(registry.filler_bank["fetch_data"]) == 2
+
+    # Test rendering logic and flattener
+    args = {"query": "test", "limit": 10, "verbose": True}
+
+    # Render multiple times to test recency exclusion and round-robin
+    phrases = set()
+    for _ in range(5):
+        phrases.add(registry.render_filler("fetch_data", args))
+
+    assert "Getting test with limit 10 (verbose: yes)." in phrases
+    assert "Hold on, fetching test." in phrases
+
+def test_render_filler_fallback() -> None:
+    """If no fillers exist, rendering returns the fallback."""
+    registry = ToolRegistry(tools=[])
+    res = registry.render_filler("unknown_tool", {})
+    assert res == "Let me work on that, one moment."

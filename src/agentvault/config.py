@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
-
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -37,6 +35,7 @@ class AgentConfig(BaseModel):
     max_tokens: int | None = Field(default=None, gt=0)
     max_iterations: int = Field(default=10, ge=1, le=100)
     max_retries: int = Field(default=3, ge=0, le=10)
+    max_history_messages: int | None = Field(default=50, ge=4)
     timeout: float = Field(default=120.0, gt=0)
 
     model_config = ConfigDict(frozen=True)

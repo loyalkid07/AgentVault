@@ -13,8 +13,14 @@ from typing import Any, Callable
 
 from pydantic import BaseModel
 
-from agentvault._types import Session, VerifierFn
-from agentvault.logging import get_logger, log_event, SpanContext
+from agentvault._types import (
+    Session,
+    VerifierFn,
+    assistant_tool_call_message,
+    bounded_llm_messages,
+    messages_with_output_schema,
+)
+from agentvault.logging import SpanContext, get_logger, log_event
 from agentvault.state.base import StateStore
 
 logger = get_logger(__name__)
@@ -29,6 +35,7 @@ async def run_agent_loop(
     system_prompt: str,
     max_iterations: int,
     max_retries: int,
+    max_history_messages: int | None,
     tool_schemas: list[dict[str, Any]] | None,
     execute_tool_call: Callable,
     state_store: StateStore,
@@ -50,33 +57,34 @@ async def run_agent_loop(
         if session is None:
             session = Session(session_id=session_id, metadata=metadata)
             session.add_message("system", system_prompt)
+        else:
+            session.metadata.update(metadata)
 
         session.add_message("user", input_text)
+        await state_store.save(session)
 
         retries_remaining = max_retries
 
         for iteration in range(1, max_iterations + 1):
+            llm_messages = bounded_llm_messages(
+                session.messages,
+                max_history_messages,
+            )
+            if output_schema is not None:
+                llm_messages = messages_with_output_schema(
+                    llm_messages,
+                    output_schema.__name__,
+                    output_schema.model_json_schema(),
+                )
             response = await llm_chat(
-                messages=session.messages,
+                messages=llm_messages,
                 tools=tool_schemas,
             )
 
             if response.tool_calls:
-                session.messages.append({
-                    "role": "assistant",
-                    "content": response.content or "",
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": str(tc.arguments),
-                            },
-                        }
-                        for tc in response.tool_calls
-                    ],
-                })
+                session.messages.append(
+                    assistant_tool_call_message(response.content, response.tool_calls)
+                )
 
                 results = await asyncio.gather(*[
                     execute_tool_call(

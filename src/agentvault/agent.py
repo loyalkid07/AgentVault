@@ -8,36 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from typing import Any, Callable, Awaitable, Type
+from typing import Any, Callable
 
 from pydantic import BaseModel
 
 from agentvault._loop import run_agent_loop
-from agentvault._types import (
-    LLMResponse,
-    Session,
-    ToolCall,
-    ToolResult,
-    VerifierResult,
-    VerifierFn,
-)
+from agentvault._types import VerifierFn
 from agentvault.config import AgentConfig
-from agentvault.errors import (
-    AgentVaultError,
-    ConfigurationError,
-    MaxIterationsError,
-    VerificationError,
-    AgentTimeoutError,
-)
+from agentvault.errors import AgentTimeoutError, ConfigurationError
 from agentvault.executors.base import Executor
 from agentvault.executors.local import AsyncLocalExecutor
 from agentvault.llm.client import LLMClient
-from agentvault.logging import get_logger, log_event, SpanContext
 from agentvault.state.base import StateStore
 from agentvault.state.memory import InMemoryStore
 from agentvault.tools.registry import ToolRegistry
-
-logger = get_logger(__name__)
 
 
 class Agent:
@@ -100,9 +84,10 @@ class Agent:
         state_store: StateStore | None = None,
         executor: Executor | None = None,
         verifier: VerifierFn | None = None,
-        output_schema: Type[BaseModel] | None = None,
+        output_schema: type[BaseModel] | None = None,
         max_iterations: int = 10,
         max_retries: int = 3,
+        max_history_messages: int | None = 50,
         temperature: float = 0.7,
         max_tokens: int | None = None,
         timeout: float = 120.0,
@@ -115,6 +100,7 @@ class Agent:
             max_tokens=max_tokens,
             max_iterations=max_iterations,
             max_retries=max_retries,
+            max_history_messages=max_history_messages,
             timeout=timeout,
         )
         self._tool_registry = ToolRegistry(tools)
@@ -128,7 +114,7 @@ class Agent:
             max_tokens=max_tokens,
             timeout=timeout,
         )
-        
+
         if getattr(self._executor, "is_distributed", False):
             raise ConfigurationError(
                 "RayExecutor is no longer supported. Use agentvault.serve.AgentDeployment "
@@ -176,9 +162,6 @@ class Agent:
         VerificationError
             If the verifier rejects after ``max_retries`` attempts.
         """
-        import asyncio
-        from agentvault.errors import AgentTimeoutError
-        
         try:
             return await asyncio.wait_for(
                 self._executor.execute(
@@ -191,7 +174,12 @@ class Agent:
                     system_prompt=self._config.system_prompt,
                     max_iterations=self._config.max_iterations,
                     max_retries=self._config.max_retries,
-                    tool_schemas=self._tool_registry.schemas if self._tool_registry.has_tools else None,
+                    max_history_messages=self._config.max_history_messages,
+                    tool_schemas=(
+                        self._tool_registry.schemas
+                        if self._tool_registry.has_tools
+                        else None
+                    ),
                     execute_tool_call=self._tool_registry.execute_tool_call,
                     state_store=self._state_store,
                     llm_chat=self._llm.chat,
@@ -201,7 +189,10 @@ class Agent:
                 timeout=self._config.timeout,
             )
         except asyncio.TimeoutError as e:
-            raise AgentTimeoutError(f"Agent '{self.name}' exceeded global timeout of {self._config.timeout}s") from e
+            raise AgentTimeoutError(
+                f"Agent '{self.name}' exceeded global timeout of "
+                f"{self._config.timeout}s"
+            ) from e
 
     def run_sync(
         self,
@@ -211,9 +202,8 @@ class Agent:
     ) -> str | BaseModel:
         """Synchronous wrapper around ``run()`` for scripts and notebooks.
 
-        Creates a new event loop if none is running (e.g., in scripts).
-        Uses the existing loop if called from within an async context
-        that supports nested runs (e.g., Jupyter with nest_asyncio).
+        Creates a new event loop when called from synchronous code. Inside an
+        active event loop, callers must use ``await agent.run(...)``.
         """
         try:
             loop = asyncio.get_running_loop()
@@ -223,15 +213,7 @@ class Agent:
         if loop is None:
             return asyncio.run(self.run(input_text, session_id, **metadata))
 
-        # If inside an existing loop (e.g. Jupyter), try nest_asyncio
-        try:
-            import nest_asyncio
-            nest_asyncio.apply()
-            return asyncio.run(self.run(input_text, session_id, **metadata))
-        except ImportError:
-            raise RuntimeError(
-                "Cannot call run_sync() from within a running event loop. "
-                "Use 'await agent.run()' instead, or install nest_asyncio."
-            )
-
-
+        raise RuntimeError(
+            "Cannot call run_sync() from within a running event loop. "
+            "Use 'await agent.run()' instead."
+        )

@@ -8,18 +8,10 @@ from typing import Any, Callable, Coroutine
 
 class Executor(ABC):
     """Base class for all AgentVault executors.
-    
-    IMPLEMENTATION NOTE FOR OPTION A:
-    This base class uses Option A (minimal API surface change) for distributed 
-    execution constraints. The `execute()` method remains the single interface 
-    for both local and distributed execution. However, distributed executors 
-    (like RayExecutor) enforce a strict contract at runtime: all arguments 
-    passed to `execute` MUST be JSON-serializable primitives or Pydantic 
-    BaseModels. Live object references (e.g., bound methods, in-memory state 
-    stores) are rejected immediately with a ConfigurationError. This prevents 
-    silent or cryptic cloudpickle serialization failures across the process 
-    boundary. Local executors (e.g. AsyncLocalExecutor) are free to accept 
-    live objects since they do not cross a process boundary.
+
+    Distributed serving deliberately does not use this abstraction. Ray Serve
+    deployments initialize their clients and tools inside persistent replicas;
+    this executor interface remains for local execution strategies.
     """
 
     @property

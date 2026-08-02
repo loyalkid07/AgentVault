@@ -24,15 +24,32 @@ Public API surface:
     AgentVaultError, MaxIterationsError, VerificationError
 """
 
+from agentvault._types import LLMResponse, Session, ToolCall, ToolResult, VerifierResult
 from agentvault.agent import Agent
-from agentvault.errors import AgentVaultError, MaxIterationsError, VerificationError
+from agentvault.errors import (
+    AgentTimeoutError,
+    AgentVaultError,
+    ConfigurationError,
+    LLMConnectionError,
+    LLMContextLengthError,
+    LLMError,
+    LLMRateLimitError,
+    MaxIterationsError,
+    StateConflictError,
+    StateConnectionError,
+    StateSerializationError,
+    StateStoreError,
+    ToolDefinitionError,
+    ToolError,
+    ToolExecutionError,
+    VerificationError,
+)
+from agentvault.executors import AsyncLocalExecutor
 from agentvault.orchestrator import Orchestrator, OrchestratorError
+from agentvault.serve import AgentDeployment
+from agentvault.state import InMemoryStore, RedisStore
 from agentvault.tools import tool
 from agentvault.tools.mcp_client import MCPToolProvider
-from agentvault.state import InMemoryStore, RedisStore
-from agentvault.executors import AsyncLocalExecutor
-from agentvault._types import Session, VerifierResult, ToolCall, LLMResponse, ToolResult
-from agentvault.serve import AgentDeployment
 from agentvault.voice import sentence_chunks
 
 __version__ = "0.2.0"
@@ -61,7 +78,20 @@ __all__ = [
     "ToolResult",
     # Errors
     "AgentVaultError",
+    "AgentTimeoutError",
+    "ConfigurationError",
     "MaxIterationsError",
     "VerificationError",
     "OrchestratorError",
+    "StateStoreError",
+    "StateConnectionError",
+    "StateSerializationError",
+    "StateConflictError",
+    "LLMError",
+    "LLMConnectionError",
+    "LLMRateLimitError",
+    "LLMContextLengthError",
+    "ToolError",
+    "ToolDefinitionError",
+    "ToolExecutionError",
 ]
